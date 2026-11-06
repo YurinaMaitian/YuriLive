@@ -1,0 +1,14 @@
+{
+  "pages": [
+    {
+      "path": "pages/index/index",
+      "style": { "navigationBarTitleText": "YuriLive", "navigationStyle": "custom" }
+    }
+  ],
+  "globalStyle": {
+    "navigationBarTextStyle": "black",
+    "navigationBarTitleText": "YuriLive",
+    "navigationBarBackgroundColor": "#f5f4f1",
+    "backgroundColor": "#f5f4f1"
+  }
+}
