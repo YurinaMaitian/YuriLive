@@ -48,6 +48,7 @@ public partial class MainWindow : Window
     private IntPtr _mouseHook = IntPtr.Zero;
     private DateTime _menuOpenedAt;
     private bool _forceClose;           // 真退出标记(托盘菜单"退出")
+    private bool _closed;                 // 关闭中: 此后一切回调禁止碰 _mp/_libvlc(native 已释放, 碰即 0xC0000005)
     private bool _seekPendingBroadcast;  // seek 广播待决: 等 Playing 事件(真实落点)再报
     private long _playRetryAt;           // 起播看门狗: Play 发出后 2.5s 仍未在播 → Stop+Play 重试一次
     private bool _progPlay, _progPause;
@@ -93,6 +94,7 @@ public partial class MainWindow : Window
         });
         _mp.Playing += (s, e) =>
         {
+            if (_closed) return;
             if (_progPlay) _progPlay = false;
             else if (!_hostActive) _localPaused = false;
             Dispatcher.BeginInvoke(new Action(UpdateFollowText));
@@ -105,6 +107,7 @@ public partial class MainWindow : Window
         };
         _mp.Paused += (s, e) =>
         {
+            if (_closed) return;
             if (_progPause) _progPause = false;
             else if (!_hostActive) _localPaused = true;
             _playRetryAt = 0;   // 任何真实暂停(含用户手动)都取消重试——丢播的特征是"没有事件"
@@ -228,6 +231,7 @@ public partial class MainWindow : Window
     /** 托盘菜单数据源: 歌名/封面/播控态 */
     private void UpdateTrayInfo()
     {
+        if (_closed) return;
         TrayTitle.Text = _curPath.Length > 0 ? nameOf(_curPath) : "等待主持人选片…";
         TraySub.Text = _hostActive ? "主持人" : "跟随中";
         TrayPlay.Content = _mp.IsPlaying ? "❚❚" : "▶";
@@ -330,10 +334,19 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        // ★ 先立旗: 关闭后 libvlc 事件/BeginInvoke 排队的回调仍在路上,
+        //   它们若再读 _mp.IsPlaying 等(native 已释放)必触发 0xC0000005 硬崩溃
+        _closed = true;
         _drift.Stop(); _graceTimer?.Stop();
         if (_mouseHook != IntPtr.Zero) UnhookWindowsHookEx(_mouseHook);
         _tray?.Dispose();
-        _client.Dispose(); _mp.Dispose(); _libvlc.Dispose();
+        _client.Dispose();
+        // native 拆除挪后台: libvlc 礼貌关闭两条 HTTP 流要约 1s, 在 UI 线程上拖住窗口关闭。
+        // 安全前提=_closed 旗已封死一切回调, 后台拆资源不会被任何路径重入
+        Task.Run(() =>
+        {
+            try { _mp.Stop(); _mp.Dispose(); _libvlc.Dispose(); } catch { /* 半释放则跳过 */ }
+        });
         base.OnClosed(e);
     }
 
@@ -379,6 +392,7 @@ public partial class MainWindow : Window
 
     private void UpdateFollowText()
     {
+        if (_closed) return;
         TxtFollow.Text = _hostLeft ? "主持人已离开" : _hostAway ? "主持人暂离"
             : _localPaused ? "已暂停" : _hostOnline || _key.Length == 0 ? "跟随中" : "重连中…";
         TxtRole.Text = _hostActive ? "主持人 · 你的播放即全场"
@@ -629,6 +643,7 @@ public partial class MainWindow : Window
 
     private void DriftTick()
     {
+        if (_closed) return;
         if (_hostActive)
         {
             if (!_seekPendingBroadcast) ThrottledSend();
@@ -656,6 +671,7 @@ public partial class MainWindow : Window
 
     private void HostSendState()
     {
+        if (_closed) return;
         if (!_hostActive || _curPath.Length == 0) return;
         // 自然结束的瞬态(EndReached 到切歌之间)不广播"暂停"——
         // 这条假暂停会让 client 立即冻结/显示"主持人已暂停", 正是间歇性"client 暂停跟随"的元凶之一
@@ -1058,6 +1074,7 @@ public partial class MainWindow : Window
 
     private void UpdateProgress()
     {
+        if (_closed) return;
         if (_seekDragging) return;
         var pos = _mp.Time / 1000.0;
         var len = _mp.Length / 1000.0;

@@ -108,8 +108,8 @@ public class YuriClient : IDisposable
             catch (Exception ex)
             {
                 ws.Dispose();
-                if (gen == _generation)
-                    _onError?.Invoke($"{ex.GetType().Name}: {ex.Message}");   // 握手失败从此可见
+                if (gen == _generation && _stopped == 0 && ex is not OperationCanceledException)
+                    _onError?.Invoke($"{ex.GetType().Name}: {ex.Message}");   // 握手失败从此可见(计划内取消除外)
                 if (!await BackoffDelayAsync(ct)) break;                      // 取消/换代则退出
                 continue;
             }
@@ -120,7 +120,11 @@ public class YuriClient : IDisposable
             _onConnection(true);
             var hb = HeartbeatLoopAsync(ws, ct);
             try { await ReceiveLoopAsync(ws, ct); }                           // 断开后抛异常/返回
-            catch (Exception ex) { _onError?.Invoke($"{ex.GetType().Name}: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                if (_stopped == 0 && ex is not OperationCanceledException)
+                    _onError?.Invoke($"{ex.GetType().Name}: {ex.Message}");
+            }
             _onConnection(false);
             try { await hb; } catch { }                                       // 清理心跳任务
             if (ReferenceEquals(_ws, ws)) _ws = null;
