@@ -47,8 +47,20 @@ HOST_KEY = os.environ.get("YL_HOST_KEY", "change-me")
 MEDIA_ROOT = Path(os.environ.get("YL_MEDIA_ROOT", str(BASE / "media"))).resolve()
 MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
 VIDEO_EXT = {".mp4", ".m4v", ".webm", ".mov"}
+# 纯音频文件: /audio/ 直通不抽取, 保持原始音质
+AUDIO_CTYPE = {
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+}
 
 YTDLP = os.environ.get("YL_YTDLP", "yt-dlp")
+# systemd 服务的 PATH 与登录 shell 不同, ffmpeg 不在 PATH 时在此配置绝对路径
+FFMPEG = os.environ.get("YL_FFMPEG", "ffmpeg")
 # Cookie 三级回落: YL_COOKIE(直接粘贴cookie字符串) > YL_COOKIES_FILE(cookies.txt) > YL_COOKIES_FROM(读本机浏览器)
 COOKIE_STR = os.environ.get("YL_COOKIE", "")
 COOKIES_FILE = os.environ.get("YL_COOKIES_FILE", "")
@@ -63,6 +75,56 @@ app = FastAPI(title="YuriLive", version="0.2.0")
 # ---------------- 同步状态 ----------------
 state = {"v": "", "playing": False, "pos": 0.0, "srv_ts": 0.0, "next": ""}
 clients: set = set()
+
+# state 持久化: VPS 重启后 client 重连能拿回选片/进度, 而不是对着死状态干等
+STATE_FILE = BASE / "state.json"
+if STATE_FILE.exists():
+    try:
+        _s = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(_s, dict) and isinstance(_s.get("v"), str):
+            for k in ("v", "playing", "pos", "srv_ts", "next"):
+                if k in _s:
+                    state[k] = _s[k]
+            state["playing"] = False  # 重启即失真的运行态: 位置可恢复, 播放态不可信
+    except Exception:
+        pass
+
+
+def save_state():
+    try:
+        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ---------------- 播放队列(host 拖拽排序, 空队列=字典序自动连播) ----------------
+QUEUE_FILE = BASE / "queue.json"
+queue: list = []
+if QUEUE_FILE.exists():
+    try:
+        _q = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        if isinstance(_q, list):
+            queue = [x for x in _q if isinstance(x, str)]
+    except Exception:
+        queue = []
+
+
+def save_queue():
+    try:
+        QUEUE_FILE.write_text(json.dumps(queue, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+async def _clear_queue():
+    """host 消失即清空播放列表(无记忆语义)"""
+    global queue
+    if queue:
+        queue = []
+        save_queue()
+        await broadcast({"t": "queue", "items": []})
+
+
 meta: dict = {}  # ws -> {"role", "device", "active", "last_seen"}
 active_host = None  # 当前上线(唯一有播放控制权)的 host ws
 
@@ -116,6 +178,7 @@ async def ws_endpoint(ws: WebSocket, key: str = "", name: str = ""):
             "active": is_active,
             "host_online": active_host is not None,
             "state": dict(state),
+            "queue": list(queue),
         }
     )
     if is_active:
@@ -139,12 +202,25 @@ async def ws_endpoint(ws: WebSocket, key: str = "", name: str = ""):
                 state["pos"] = float(msg.get("pos", 0))
                 state["srv_ts"] = time.time()
                 state["next"] = next_of(state["v"])
+                save_state()
                 await broadcast({"t": "state", **state})
                 # 音轨预热: 换片时抽当前+下一片, 播放中切音频模式零等待
                 if state["v"] and state["v"] != old_v:
                     asyncio.create_task(prewarm_audio(state["v"]))
                     if state["next"]:
                         asyncio.create_task(prewarm_audio(state["next"]))
+            elif t == "queue" and meta[ws]["active"]:
+                # host 拖拽排序后的队列: 校验合法性, 持久化并广播
+                valid = {f["path"] for f in list_all_files()}
+                items = msg.get("items", [])
+                queue[:] = [p for p in items if isinstance(p, str) and p in valid][:500]
+                save_queue()
+                await broadcast({"t": "queue", "items": list(queue)})
+                # 下一首可能变了, 顺手预热新 next 的音轨
+                if state["v"]:
+                    nxt = next_of(state["v"])
+                    if nxt:
+                        asyncio.create_task(prewarm_audio(nxt))
             elif t == "host_up" and role == "host":
                 # 上线接管: 原 active 降为下线态(仍是host身份, 可再抢回)
                 if active_host is not ws:
@@ -161,9 +237,10 @@ async def ws_endpoint(ws: WebSocket, key: str = "", name: str = ""):
                     # 紧随一条 state 给新 active, 前端据此恢复播放
                     await ws.send_json({"t": "state", **state})
             elif t == "host_down" and meta[ws]["active"]:
-                # 主动下线: state 保留, client 进宽限
+                # 主动下线: state 保留, 队列清空(无记忆), client 进宽限
                 meta[ws]["active"] = False
                 active_host = None
+                await _clear_queue()
                 await broadcast({"t": "host_gone"})
     except WebSocketDisconnect:
         pass
@@ -175,6 +252,10 @@ async def ws_endpoint(ws: WebSocket, key: str = "", name: str = ""):
         if m and m.get("active"):
             # active host 掉线: state 保留给下一位接管, 广播宽限开始
             active_host = None
+            # 看门狗踢除(假死/休眠)保留队列——host 重连自动接管即续播;
+            # 真正关闭(关标签页)才清空, 维持"无记忆"语义
+            if not m.get("watchdog_kicked"):
+                await _clear_queue()
             await broadcast({"t": "host_gone"})
         await broadcast_count()
 
@@ -185,7 +266,7 @@ async def _bg_tasks():
     async def hb_loop():
         while True:
             await asyncio.sleep(25)
-            await broadcast({"t": "hb"})
+            await broadcast({"t": "hb", "sts": time.time()})
 
     # 看门狗: 45s 无任何消息的连接视为半开, 主动 close 触发 finally 清理
     async def watchdog_loop():
@@ -199,6 +280,8 @@ async def _bg_tasks():
                         f"[yurilive] 看门狗踢掉半开连接({m['device']}/{m['role']})",
                         flush=True,
                     )
+                    # 假死特征(TCP 还在只是没心跳, 常见于标签页休眠): 标记, 保留播放队列
+                    m["watchdog_kicked"] = True
                     try:
                         await ws.close()
                     except Exception:
@@ -226,7 +309,7 @@ def list_all_files(include_merged: bool = True):
             MEDIA_ROOT.rglob("*"),
             key=lambda x: (str(x.parent.relative_to(MEDIA_ROOT)), x.name),
         ):
-            if p.is_file() and p.suffix.lower() in VIDEO_EXT:
+            if p.is_file() and p.suffix.lower() in (VIDEO_EXT | set(AUDIO_CTYPE)):
                 if not include_merged and "_merged" in p.name:
                     continue
                 st = p.stat()
@@ -240,8 +323,8 @@ def list_all_files(include_merged: bool = True):
     return files
 
 
-def next_of(path: str) -> str:
-    """排序(排除 _merged)后的下一片; 最后一片返回空串"""
+def dict_next(path: str) -> str:
+    """字典序(排除 _merged)后的下一个; 最后返回空串"""
     if not path:
         return ""
     paths = [f["path"] for f in list_all_files(include_merged=False)]
@@ -253,6 +336,17 @@ def next_of(path: str) -> str:
         if p > path:
             return p
     return ""
+
+
+def next_of(path: str) -> str:
+    """播放队列优先且循环: 当前曲在队列中 → 下一个(末尾回队头);
+    不在队列 → 回退字典序。host 点歌时前端会生成以当前曲开头的旋转队列"""
+    if not path:
+        return ""
+    if path in queue:
+        i = queue.index(path)
+        return queue[(i + 1) % len(queue)]
+    return dict_next(path)
 
 
 @app.get("/api/videos")
@@ -401,31 +495,55 @@ def _audio_key(target: Path) -> str:
     return hashlib.md5(f"{target}|{target.stat().st_mtime}".encode()).hexdigest()[:16]
 
 
-async def _run_ffmpeg(cmd) -> bool:
+async def _run_ffmpeg(cmd):
+    """返回 (ok, stderr尾部)。失败必须把真实报错带出来, 不再静默吞掉"""
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
-        await asyncio.wait_for(proc.wait(), timeout=7200)
-        return proc.returncode == 0
-    except Exception:
-        return False
+    except FileNotFoundError:
+        return (
+            False,
+            f"找不到可执行文件: {cmd[0]} (systemd PATH 与登录 shell 不同, 检查 ffmpeg 位置)".encode(),
+        )
+    except Exception as e:
+        return False, str(e).encode()
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=7200)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False, "ffmpeg 超时(7200s)".encode()
+    return proc.returncode == 0, (err or b"")[-500:]
 
 
 async def _extract_audio(target: Path, out_f: Path) -> bool:
     """ffmpeg 抽音轨到唯一命名 .tmp 临时文件, 成功后原子替换, 杜绝并发双写损坏"""
     tmp_f = out_f.with_name(out_f.name + f".{uuid.uuid4().hex[:8]}.tmp")
-    ok = await _run_ffmpeg(
-        ["ffmpeg", "-y", "-i", str(target), "-vn", "-c:a", "copy", str(tmp_f)]
+    ok, err = await _run_ffmpeg(
+        [
+            FFMPEG,
+            "-y",
+            "-i",
+            str(target),
+            "-vn",
+            "-c:a",
+            "copy",
+            "-f",
+            "ipod",
+            str(tmp_f),
+        ]
     )
     if not ok or not tmp_f.exists() or tmp_f.stat().st_size == 0:
         tmp_f.unlink(missing_ok=True)
         # copy 失败(音轨不兼容)回落转码 aac
-        ok = await _run_ffmpeg(
+        ok, err = await _run_ffmpeg(
             [
-                "ffmpeg",
+                FFMPEG,
                 "-y",
                 "-i",
                 str(target),
@@ -434,6 +552,8 @@ async def _extract_audio(target: Path, out_f: Path) -> bool:
                 "aac",
                 "-b:a",
                 "96k",
+                "-f",
+                "ipod",
                 str(tmp_f),
             ]
         )
@@ -446,14 +566,17 @@ async def _extract_audio(target: Path, out_f: Path) -> bool:
         )
         return True
     tmp_f.unlink(missing_ok=True)
-    print(f"[yurilive] 音轨抽取失败: {target.name}", flush=True)
+    print(
+        f"[yurilive] 音轨抽取失败: {target.name} | {err.decode('utf-8', 'ignore')}",
+        flush=True,
+    )
     return False
 
 
 async def prewarm_audio(rel_path: str):
-    """后台预热: 已缓存/正在抽则立即返回"""
+    """后台预热: 已缓存/正在抽则立即返回; 纯音频无需抽取"""
     target = _resolve_media(rel_path)
-    if target is None:
+    if target is None or target.suffix.lower() in AUDIO_CTYPE:
         return
     key = _audio_key(target)
     out_f = AUDIO_CACHE / f"{key}.m4a"
@@ -521,11 +644,13 @@ def media(full_path: str, range: str = Header(default="")):
     target = _resolve_media(full_path)
     if target is None:
         return JSONResponse({"error": "not found"}, status_code=404)
-    ctype = (
-        "video/mp4"
-        if target.suffix.lower() in (".mp4", ".m4v", ".mov")
-        else "video/webm"
-    )
+    ext = target.suffix.lower()
+    if ext in AUDIO_CTYPE:
+        ctype = AUDIO_CTYPE[ext]
+    elif ext in (".mp4", ".m4v", ".mov"):
+        ctype = "video/mp4"
+    else:
+        ctype = "video/webm"
     return _range_stream(target, ctype, range)
 
 
@@ -536,6 +661,9 @@ async def audio(full_path: str, range: str = Header(default="")):
     target = _resolve_media(full_path)
     if target is None:
         return JSONResponse({"error": "not found"}, status_code=404)
+    if target.suffix.lower() in AUDIO_CTYPE:
+        # 纯音频文件直通: 无需抽取, 保持无损零延迟
+        return _range_stream(target, AUDIO_CTYPE[target.suffix.lower()], range)
     key = _audio_key(target)
     out_f = AUDIO_CACHE / f"{key}.m4a"
     if not out_f.exists():

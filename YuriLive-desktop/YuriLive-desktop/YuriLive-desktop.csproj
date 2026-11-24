@@ -2,11 +2,31 @@
 
     <PropertyGroup>
         <OutputType>WinExe</OutputType>
+        <AssemblyName>YuriLive</AssemblyName>
+        <!-- 任务栏/托盘图标: 需配合项目根目录的 app.ico(16~256 全尺寸) -->
+        <ApplicationIcon>app.ico</ApplicationIcon>
         <TargetFramework>net10.0-windows</TargetFramework>
-        <RootNamespace>YuriLive_desktop</RootNamespace>
         <Nullable>enable</Nullable>
+        <!-- 项目名带连字符非法于 C# 命名空间, 显式指定合法根命名空间(与 x:Class 一致) -->
+        <RootNamespace>YuriLive_desktop</RootNamespace>
         <ImplicitUsings>enable</ImplicitUsings>
         <UseWPF>true</UseWPF>
+        <!-- NotifyIcon 托盘需要 WinForms 互操作(内置, 无新包)。
+             UseWindowsForms 会全局引入 System.Windows.Forms/System.Drawing 命名空间,
+             与 WPF 的 Button/Color/Point/Brushes/KeyEventArgs 撞名(CS0104)——下方精确移除,
+             代码内所需的 NotifyIcon 等已用 using 别名单独引入 -->
+        <UseWindowsForms>true</UseWindowsForms>
     </PropertyGroup>
+
+    <ItemGroup>
+        <!-- VLC 的 .NET 绑定(WPF 控件) + libvlc 原生库(自动部署 dll 到输出目录) -->
+        <PackageReference Include="LibVLCSharp.WPF" Version="3.9.*" />
+        <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.*" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Using Remove="System.Windows.Forms" />
+        <Using Remove="System.Drawing" />
+    </ItemGroup>
 
 </Project>

@@ -12,6 +12,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.net.URLEncoder
+import kotlin.random.Random
 
 // ================= 数据模型 =================
 
@@ -50,6 +51,13 @@ class YuriClient(
     @Volatile private var stopped = false
     private var lastKey = ""
     private var lastName = ""
+    // ★ 时钟校准(Snapcast 穷人版): 最近 N 次偏移采样取中位数, RTT 离群弃样,
+    //   单次校准移动钳制 ±100ms——为将来 TOL_S 收紧铺路, 校准跳变不会误导修正
+    @Volatile private var offsetInternal = 0L
+    private val offsetSamples = ArrayDeque<Long>()
+    private val rttSamples = ArrayDeque<Long>()
+    private var failCount = 0
+    val clockOffset: Long get() = offsetInternal
 
     fun connect(key: String, name: String) {
         lastKey = key; lastName = name
@@ -59,6 +67,7 @@ class YuriClient(
         ws = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
                 lastMsgAt = System.currentTimeMillis()
+                failCount = 0   // 连接成功, 退避复位
                 onConnection(true)
                 startHeartbeat()
             }
@@ -86,6 +95,15 @@ class YuriClient(
         teardown()
     }
 
+    /** 息屏/后台回来调用: 连接已死(>40s 无消息)则主动 close 触发重连循环。
+     *  ★ lastMsgAt==0 表示"从未连接过"(冷启动), 此时绝不许踢——否则 app 一启动就掐死新连接,
+     *    重连 hello 被连环踢丢, 播放列表等 hello 数据将长时间为空 */
+    fun kickIfStale() {
+        if (lastMsgAt > 0 && System.currentTimeMillis() - lastMsgAt > 40_000) {
+            scope.launch { ws?.close(1000, "kick stale") }
+        }
+    }
+
     private fun teardown() {
         heartbeatJob?.cancel()
         ws?.close(1000, null)
@@ -107,12 +125,31 @@ class YuriClient(
         }
     }
 
+    /** 指数退避+抖动: 2s→4s→8s→16s→30s 封顶, 抖动 0~1s 防全体 client 齐刷刷重试打爆小 VPS */
     private fun reconnectLater() {
         if (stopped) return
         scope.launch {
-            delay(2000)
+            failCount++
+            val base = minOf(2000L shl minOf(failCount, 4), 30_000)
+            delay(base + Random.nextLong(0, 1000))
             if (!stopped) connect(lastKey, lastName)
         }
+    }
+
+    /** 偏移采样: RTT 超 1.5×中位+50ms 弃样; 中位数为目标, 单次移动钳 ±100ms */
+    private fun calibrateOffset(offset: Long, rtt: Long?) {
+        rtt?.let {
+            rttSamples.addLast(it)
+            if (rttSamples.size > 20) rttSamples.removeFirst()
+            val med = rttSamples.sorted()[rttSamples.size / 2]
+            if (it > med * 3 / 2 + 50) return
+        }
+        offsetSamples.addLast(offset)
+        if (offsetSamples.size > 10) offsetSamples.removeFirst()
+        val s = offsetSamples.sorted()
+        val target = if (s.size % 2 == 1) s[s.size / 2]
+        else (s[s.size / 2 - 1] + s[s.size / 2]) / 2
+        offsetInternal += (target - offsetInternal).coerceIn(-100, 100)
     }
 
     private fun parse(text: String): YuriEvent? = try {
@@ -138,7 +175,17 @@ class YuriClient(
             "host_gone" -> YuriEvent.HostGone
             // 服务端 sts 是 time.time()(秒, float): 须转毫秒再与客户端 currentTimeMillis 同域,
             // 否则 clockOffset ≈ -1.73e12, expectedPos 天文负, 同步周期性回退
-            "pong" -> YuriEvent.Pong(m.optLong("cts"), (m.optDouble("sts") * 1000).toLong())
+            "pong" -> {
+                val cts = m.optLong("cts")
+                val stsMs = (m.optDouble("sts") * 1000).toLong()
+                calibrateOffset(stsMs - cts, System.currentTimeMillis() - cts)
+                YuriEvent.Pong(cts, stsMs)
+            }
+            "hb" -> {
+                // 服务端 25s 心跳带 sts: 白嫖时钟校准(RTT 未知, 只进中位数池)
+                if (m.has("sts")) calibrateOffset((m.optDouble("sts") * 1000).toLong() - System.currentTimeMillis(), null)
+                null
+            }
             else -> null   // hb 等无需处理
         }
     } catch (e: Exception) {

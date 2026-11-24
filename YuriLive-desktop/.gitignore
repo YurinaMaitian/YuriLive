@@ -1,0 +1,49 @@
+# ========== .NET 构建产物 ==========
+bin/
+obj/
+out/
+publish/
+[Bb]in/
+[Oo]bj/
+
+# ========== 发布产物(含 libvlc 原生库 300MB+, 绝不入库) ==========
+*.zip
+*.7z
+publish-*/
+
+# ========== IDE / 编辑器 ==========
+.vs/
+.idea/                 # Rider / IntelliJ
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vscode/
+*.swp
+
+# ========== 测试与缓存 ==========
+TestResults/
+[Tt]est[Rr]esult*/
+*.trx
+*.coverage
+*.coveragexml
+.dotnet/
+*.cache
+
+# ========== NuGet(一律 restore, 不锁库) ==========
+*.nupkg
+*.snupkg
+**/[Pp]ackages/*
+!**/[Pp]ackages/build/
+.nuget/
+
+# ========== 日志 / 诊断 ==========
+*.log
+*.tlog
+*.tmp
+
+# ========== 系统垃圾 ==========
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store

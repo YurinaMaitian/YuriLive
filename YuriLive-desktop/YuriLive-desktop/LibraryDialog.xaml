@@ -1,0 +1,31 @@
+﻿<Window x:Class="YuriLive_desktop.LibraryDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="选择影片" Height="480" Width="560" WindowStartupLocation="CenterOwner"
+        Background="#F5F5F7" FontFamily="Noto Sans SC, Segoe UI, Microsoft YaHei UI" ResizeMode="CanResizeWithGrip">
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBox x:Name="Filter" Height="32" Foreground="#1D1D1F" Background="White"
+                 BorderBrush="#E8E8ED" BorderThickness="1" Padding="10,5" TextChanged="Filter_TextChanged"/>
+        <ListBox x:Name="List" Grid.Row="1" Margin="0,10,0,0" Background="White"
+                 BorderBrush="#E8E8ED" BorderThickness="1" Foreground="#1D1D1F" MouseDoubleClick="List_DoubleClick">
+            <ListBox.ItemContainerStyle>
+                <Style TargetType="ListBoxItem">
+                    <Setter Property="Padding" Value="10,7"/>
+                    <Setter Property="Background" Value="Transparent"/>
+                    <Style.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter Property="Background" Value="#ECECF0"/>
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+            </ListBox.ItemContainerStyle>
+        </ListBox>
+        <TextBlock Grid.Row="2" Text="双击播放 · 将自动生成循环播放队列" Foreground="#86868B"
+                   FontSize="11" Margin="2,8,0,0"/>
+    </Grid>
+</Window>

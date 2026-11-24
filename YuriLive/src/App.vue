@@ -3,7 +3,6 @@
     <header class="hd">
       <div class="hd-brand">
         <span class="logo">YuriLive</span>
-        <span class="tagline">一起看 · 放映厅</span>
       </div>
       <div class="hd-right">
         <span class="badge" :class="{ host: hostActive, off: isHost && !hostActive }">{{ badgeText }}</span>
@@ -20,6 +19,7 @@
     <main class="main">
       <div ref="stageEl" class="stage" @click="stageTap">
         <video ref="videoEl" class="screen" :controls="hostActive"
+               preload="auto"
                playsinline webkit-playsinline :class="{ guest: !hostActive }"></video>
 
         <div v-if="!hostActive && (needJoin || hostLeft)" class="mask" @click.stop="hostLeft || join()">
@@ -56,9 +56,36 @@
         <template v-if="hostActive">
           <div class="ctrl-row">
             <el-select v-model="curPath" filterable placeholder="选择影片" class="pick"
-                       @change="onSelectVideo">
+                       @change="onPickFromLibrary">
               <el-option v-for="f in videos" :key="f.path" :label="f.name" :value="f.path" />
             </el-select>
+            <div class="qwrap">
+              <button class="btn ghost" @click.stop="toggleQueue">
+                播放列表<span v-if="queue.length" class="qnum">{{ queue.length }}</span>
+              </button>
+              <transition name="qpop">
+                <div v-show="queueShow" class="qpanel" @click.stop>
+                  <div class="qpanel-head">
+                    <span class="qp-title">播放列表</span>
+                    <span class="qp-count">{{ queue.length }} 首</span>
+                    <button v-if="hostActive && queue.length" class="qdel" @click="clearQueue">清空</button>
+                  </div>
+                  <ul class="qlist" @dragover="onListDragOver">
+                    <li v-for="(item, i) in queue" :key="item" :class="{ cur: item === curPath }"
+                        :draggable="hostActive"
+                        @dragstart="onDragStart(i)" @dragover.prevent @drop.prevent="onDrop(i)">
+                      <button v-if="hostActive && item !== curPath" class="qnext" title="下一首播放"
+                              @click.stop="playNext(i)">↑</button>
+                      <span class="idx">{{ i + 1 }}</span>
+                      <span class="qname" @click="hostActive && playQueueItem(item)">{{ nameOf(item) }}</span>
+                      <span v-if="item === curPath" class="now-badge">播放中</span>
+                      <button v-if="hostActive" class="qdel" title="移除" @click.stop="removeQueueItem(i)">✕</button>
+                    </li>
+                    <li v-if="!queue.length" class="qempty">从资源列表点一首歌开始<br>列表将按字典序生成并循环</li>
+                  </ul>
+                </div>
+              </transition>
+            </div>
             <el-upload :http-request="doUpload" :show-file-list="false" accept="video/*">
               <button class="btn ghost" :disabled="uploading">{{ uploading ? '上传中…' : '上传影片' }}</button>
             </el-upload>
@@ -98,6 +125,7 @@
           <span class="dot"></span>主持人暂离 · 本机继续播放中, 等待重连…
         </div>
       </div>
+
     </main>
 
     <el-dialog v-model="fetchDialog" title="爬取 B站视频" width="440px">
@@ -122,7 +150,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 const pageEl = ref(null)
@@ -159,6 +187,9 @@ const keyInput = ref(localStorage.getItem('yl-key') || '')
 const videoTime = ref(0)
 const duration = ref(0)
 const lastNext = ref('')         // 服务端广播的下一片(自动连播用)
+const queue = ref([])            // 播放队列(host 点歌自动生成, 循环, host 消失即清空)
+const queueShow = ref(false)     // 播放列表面板(hover 弹出)
+let dragIdx = -1
 
 const KEY = 'yl-key'
 
@@ -199,6 +230,7 @@ function connect() {
       hostActive.value = isHost.value && !!m.active
       hostOnline.value = !!m.host_online
       myName.value = m.name
+      queue.value = m.queue || []
       hostAway.value = false
       clearTimeout(graceTimer)
       if (hostActive.value) {
@@ -239,6 +271,8 @@ function connect() {
         localPaused.value = false
         ElMessage.info(`已在其他设备(${m.by || '新设备'})上线, 已转为观众视角`)
       }
+    } else if (m.t === 'queue') {
+      queue.value = m.items || []
     } else if (m.t === 'host_gone') {
       hostOnline.value = false
       if (hostActive.value) return
@@ -265,6 +299,16 @@ function nameOf(p) { return videos.value.find(f => f.path === p)?.name || p.spli
 
 /** host 上线接管: 用全局 state 恢复选片/进度/播放态, 然后广播接管 */
 function takeOver(s) {
+  // 本机正在播放且与快照不一致时: 服务端 state 是切换前的旧值(A 已切 B 但还没上报),
+  // 不能用它覆盖本机——否则选片被拉回 A、B 播完又从 A 算出 B 死循环。
+  // 反过来把本机真实状态推给服务端纠正。
+  const v = videoEl.value
+  const localBusy = !!curPath.value && !!(v && (v.src || loadedSrc))
+  if (localBusy && s.v !== curPath.value) {
+    console.warn('[yurilive] 接管时忽略过期 state:', s.v, '本机实际:', curPath.value)
+    setTimeout(hostSendState, 500)
+    return
+  }
   recoverState = s
   curPath.value = s.v
   curName.value = nameOf(s.v)
@@ -291,9 +335,36 @@ function expectedPos(s, atPerf) {
   return exp
 }
 
+const preloads = new Map()   // path -> Audio, 预载下一首的缓冲
+function preloadNext(p) {
+  if (!p || preloads.has(p)) return
+  const a = new Audio()
+  a.preload = 'auto'
+  a.src = mediaURL(p)
+  preloads.set(p, a)
+  if (preloads.size > 3) {   // 最多预载 3 首
+    const first = preloads.keys().next().value
+    preloads.get(first).src = ''
+    preloads.delete(first)
+  }
+}
+
 function applyState(s, force) {
   if (hostActive.value) {
-    if (s.v) { curPath.value = s.v; curName.value = nameOf(s.v) }
+    // host 分支收到的 state 全是自己上报的回声。回声与本地不一致只可能是
+    // 旧快照(pause 先于 ended 广播的 v=A), 以本地为准并反推纠正, 防止选片被拉回上一首
+    if (s.v) {
+      const v = videoEl.value
+      const localBusy = !!curPath.value && !!(v && (v.src || loadedSrc))
+      if (localBusy && s.v !== curPath.value) {
+        console.warn('[yurilive] 忽略过期回声:', s.v, '本机实际:', curPath.value)
+        setTimeout(hostSendState, 300)
+      } else {
+        curPath.value = s.v
+        curName.value = nameOf(s.v)
+      }
+      if (s.next) lastNext.value = s.next
+    }
     return
   }
   if (!s.v) return
@@ -305,7 +376,10 @@ function applyState(s, force) {
     clearTimeout(graceTimer)
   }
   lastState = s
-  if (s.next) lastNext.value = s.next
+  if (s.next) {
+    lastNext.value = s.next
+    if (s.playing) preloadNext(s.next)   // 播放中才预载, 暂停/终止不浪费流量
+  }
   hostPaused.value = !s.playing
   if (s.v !== curPath.value || force) {
     curPath.value = s.v
@@ -328,13 +402,23 @@ function chase(s) {
   if (!s.playing && !v.paused) v.pause()
 }
 
-/** 播放被拒 → 降级静音自动播放(保画面同步) → 再不行等用户点击 */
+/** 缓冲足够才出声: 元数据就绪即播会在开头缓冲耗尽处微停顿(stall),
+ *  等 canplay(浏览器判定可不间断播放)再播; 1.5s 兜底防 canplay 不来卡死 */
 function tryPlay(v) {
-  const p = v.play()
-  if (p && p.catch) p.catch(() => {
-    v.muted = true
-    v.play().then(() => { mutedByPolicy.value = true }).catch(() => { needJoin.value = true })
-  })
+  const start = () => {
+    const p = v.play()
+    if (p && p.catch) p.catch(() => {
+      v.muted = true
+      v.play().then(() => { mutedByPolicy.value = true }).catch(() => { needJoin.value = true })
+    })
+  }
+  if (v.readyState >= 3) { start(); return }
+  const onCan = () => { v.removeEventListener('canplay', onCan); start() }
+  v.addEventListener('canplay', onCan)
+  setTimeout(() => {
+    v.removeEventListener('canplay', onCan)
+    if (v.paused) start()
+  }, 1500)
 }
 
 function stageTap() {
@@ -535,15 +619,96 @@ function nextOfLocal(p) {
   return ''
 }
 
+/** 队列语义: null=不在队列(走字典序), 否则=队列下一个(末尾回队头, 循环) */
+function nextInQueue(p) {
+  const i = queue.value.indexOf(p)
+  if (i < 0 || !queue.value.length) return null
+  return queue.value[(i + 1) % queue.value.length]
+}
+
 function onEnded() {
   if (!hostActive.value) return
-  const next = lastNext.value || nextOfLocal(curPath.value)
-  if (next) {
-    ElMessage.info('本分片结束, 自动切换下一片')
+  const qn = nextInQueue(curPath.value)
+  if (qn !== null) {
+    // 队列模式(含单曲循环): 直接切, 循环无终点
+    onSelectVideo(qn, true)
+    return
+  }
+  const next = nextOfLocal(curPath.value) || lastNext.value
+  if (next && next !== curPath.value) {
+    ElMessage.info('自动播放下一首')
     onSelectVideo(next, true)
   } else {
-    hostSendState()   // 已是 paused → 广播 playing:false, 全部停止
+    hostSendState()
   }
+}
+
+// ---------- 播放队列: 点歌生成, 循环语义, host 消失服务端即清空 ----------
+function sendQueue(items) { send({ t: 'queue', items }) }
+
+/** 点资源 → 整个列表按字典序、以所点项开头旋转, 之后循环播放 */
+function buildQueueFrom(p) {
+  const list = videos.value
+    .filter(f => !f.name.includes('_merged'))
+    .slice()
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  const i = list.findIndex(f => f.path === p)
+  const rotated = i >= 0 ? [...list.slice(i), ...list.slice(0, i)] : list
+  return rotated.map(f => f.path)
+}
+
+/** 资源列表点歌: 播放 + 生成循环队列 */
+function onPickFromLibrary(p) {
+  if (hostActive.value) sendQueue(buildQueueFrom(p))
+  onSelectVideo(p)
+}
+
+function toggleQueue() { queueShow.value = !queueShow.value }
+function closeQueuePanel() { queueShow.value = false }
+watch(queueShow, s => {
+  // 点击面板外任意处关闭
+  if (s) document.addEventListener('click', closeQueuePanel)
+  else document.removeEventListener('click', closeQueuePanel)
+})
+watch(queueShow, async s => {
+  if (!s) return
+  await nextTick()
+  const el = document.querySelector('.qlist .cur')
+  if (el) el.scrollIntoView({ block: 'center' })
+})
+
+function removeQueueItem(i) { sendQueue(queue.value.filter((_, x) => x !== i)) }
+function clearQueue() { sendQueue([]) }
+function playQueueItem(p) { if (hostActive.value) onSelectVideo(p, true) }
+function onDragStart(i) { dragIdx = i }
+function onDrop(i) {
+  if (!hostActive.value || dragIdx < 0 || dragIdx === i) { dragIdx = -1; return }
+  const items = queue.value.slice()
+  const [moved] = items.splice(dragIdx, 1)
+  items.splice(i, 0, moved)
+  dragIdx = -1
+  sendQueue(items)
+}
+
+/** 下一首播放: 把第 i 项移到"正在播放"的下一位置, 免去长距离拖拽 */
+function playNext(i) {
+  if (!hostActive.value) return
+  const items = queue.value.slice()
+  const curIdx = items.indexOf(curPath.value)
+  const [moved] = items.splice(i, 1)
+  const insertAt = curIdx < 0 ? 0 : (i < curIdx ? curIdx : curIdx + 1)
+  items.splice(insertAt, 0, moved)
+  sendQueue(items)
+}
+
+/** 拖拽中滚轮代理: 拖到列表上下边缘 36px 区域时自动滚动(原生 DnD 期间滚轮被浏览器禁用) */
+function onListDragOver(e) {
+  const ul = e.currentTarget
+  const rect = ul.getBoundingClientRect()
+  const y = e.clientY - rect.top
+  const zone = 36
+  if (y < zone) ul.scrollTop -= 10
+  else if (y > rect.height - zone) ul.scrollTop += 10
 }
 
 function onSelectVideo(p, autoplay = false) {
@@ -561,8 +726,8 @@ function onSelectVideo(p, autoplay = false) {
   const onMeta = () => {
     v.removeEventListener('loadedmetadata', onMeta)
     applyLock = false
-    v.currentTime = 0
-    if (autoplay) { v.play().catch(() => { tryPlay(v) }) }
+    if (v.currentTime !== 0) v.currentTime = 0   // 已是 0 就别动, 多余 seek 会造成微停顿
+    if (autoplay) { tryPlay(v) }
     else { v.pause() }
     setTimeout(hostSendState, 300)
   }
@@ -823,7 +988,6 @@ button { font-family: inherit; }
 }
 .logo::after { content: ""; display: inline-block; width: 8px; height: 8px;
   border-radius: 50%; background: var(--yl-accent); margin-left: 6px; }
-.tagline { margin-left: 12px; font-size: 12px; letter-spacing: .35em; color: var(--yl-dim); }
 .hd-right { display: flex; align-items: center; gap: 12px; }
 .badge {
   font-size: 12px; padding: 3px 12px; border-radius: 999px;
@@ -927,15 +1091,74 @@ button { font-family: inherit; }
 .follow.paused { color: #d9a441; }
 .follow.paused i { background: #d9a441; }
 
+/* ---------- 播放列表(hover 弹出, 网易云式) ---------- */
+.qwrap { position: relative; display: inline-block; }
+.qnum {
+  display: inline-block; margin-left: 6px; min-width: 18px; padding: 0 5px;
+  font-size: 11px; line-height: 16px; text-align: center;
+  background: var(--yl-accent); color: #fff; border-radius: 999px;
+}
+.qpanel {
+  position: absolute; left: 0; bottom: calc(100% + 10px); z-index: 30;
+  width: min(360px, 88vw); max-height: min(430px, 62vh);
+  display: flex; flex-direction: column;
+  background: var(--yl-card); border: 1px solid var(--yl-line); border-radius: 14px;
+  box-shadow: 0 18px 50px -12px rgba(38, 34, 30, .28);
+  padding: 12px 10px 10px;
+}
+.qpop-enter-active, .qpop-leave-active { transition: opacity .16s ease, transform .16s ease; }
+.qpop-enter-from, .qpop-leave-to { opacity: 0; transform: translateY(8px); }
+.qpanel-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 0 8px 10px; border-bottom: 1px solid var(--yl-line);
+}
+.qp-title { font-size: 13px; font-weight: 700; letter-spacing: .04em; }
+.qp-count { font-size: 11px; color: var(--yl-dim); flex: 1; }
+.qlist { list-style: none; margin: 6px 0 0; padding: 0; overflow-y: auto; flex: 1; }
+.qlist li {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; border-radius: 9px; font-size: 13px; color: var(--yl-text);
+  border-left: 3px solid transparent; transition: background .12s;
+}
+.qlist li:hover { background: var(--yl-bg); }
+.qlist li[draggable="true"] { cursor: grab; }
+.qlist li[draggable="true"]:active { cursor: grabbing; }
+.qlist li.cur { background: #fdeef3; border-left-color: var(--yl-accent); }
+.qlist li.cur .qname { color: var(--yl-accent); font-weight: 700; }
+.qlist li.qempty {
+  display: block; text-align: center; color: var(--yl-dim);
+  font-size: 12px; line-height: 1.8; padding: 26px 10px; cursor: default;
+}
+.qnext {
+  flex: none; width: 22px; height: 22px; padding: 0; line-height: 1;
+  border: none; border-radius: 6px; background: none;
+  color: var(--yl-dim); font-size: 13px; cursor: pointer;
+}
+.qnext:hover { color: var(--yl-accent); background: #fdeef3; }
+.idx { font-size: 11px; color: var(--yl-dim); width: 18px; text-align: right; flex: none; }
+.qname {
+  flex: 1; min-width: 0; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.now-badge {
+  flex: none; font-size: 10px; color: var(--yl-accent);
+  border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px;
+}
+.qdel {
+  flex: none; border: none; background: none; cursor: pointer;
+  color: var(--yl-dim); font-size: 12px; padding: 2px 6px; border-radius: 6px;
+}
+.qdel:hover { color: #d05555; background: #fdeeee; }
+
 @media (max-width: 768px) {
   .hd { width: 100%; padding: 14px 16px 10px; }
   .logo { font-size: 20px; }
-  .tagline { display: none; }
   .main { width: 100%; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
   .stage { border-radius: 0; border-left: none; border-right: none; }
   .dock { padding: 0 16px; }
   .ctrl-row { gap: 8px; }
   .pick { width: 100%; order: -1; }
+  .qpanel { position: fixed; right: 12px; left: 12px; bottom: 76px; width: auto; max-height: 56vh; }
   .mask-title { font-size: 21px; }
 }
 @media (prefers-reduced-motion: reduce) {

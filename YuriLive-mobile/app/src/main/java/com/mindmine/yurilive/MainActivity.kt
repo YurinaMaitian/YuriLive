@@ -129,6 +129,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("yl", MODE_PRIVATE)
+        // ★ 前台服务先拉起: 息屏后进程不被冻结/杀死, WS 长连接与播放才能活着
+        ContextCompat.startForegroundService(this, Intent(this, PlaybackService::class.java))
         // WS 回调在 OkHttp 后台线程, 全部投递回主线程再动 UI
         yuri = YuriClient(
             onEvent = { ev -> mainHandler.post { onEvent(ev) } },
@@ -146,6 +148,12 @@ class MainActivity : ComponentActivity() {
         yuri.close()
         controller?.release()
         super.onDestroy()
+    }
+
+    /** 息屏/后台回来: 连接已死(>40s 无消息)则主动断开触发重连, hello 会带最新 state 自动追 */
+    override fun onResume() {
+        super.onResume()
+        yuri.kickIfStale()
     }
 
     private fun bindPlayer() {
@@ -170,10 +178,13 @@ class MainActivity : ComponentActivity() {
                     else if (!hostActive) localPaused = false
                 } else {
                     if (programmaticPause) programmaticPause = false
-                    // 无程序标记的暂停 = 用户(APP内/通知栏)点的暂停 → 暂停跟随
-                    // (不这么归因的话, 5s 对账会把它当"系统静默暂停"重新拉起,
-                    //  表现为"通知点暂停没反应")
-                    else if (!hostActive) localPaused = true
+                    // ★ 无程序标记的暂停分两种:
+                    //   playbackState==BUFFERING → 缓冲(典型: 切歌瞬间下一片未缓存)——不是用户意图,
+                    //   绝不置 localPaused, 否则跟随被锁死, 5s 对账永不自动恢复;
+                    //   其余 → 用户(APP内/通知栏)点的暂停 → 暂停跟随
+                    //   (不这么归因的话, 5s 对账会把它当"系统静默暂停"重新拉起,
+                    //    表现为"通知点暂停没反应")
+                    else if (!hostActive && p.playbackState != Player.STATE_BUFFERING) localPaused = true
                 }
                 if (hostActive) hostSendState()          // 播放/暂停事件即广播
             }
@@ -234,7 +245,7 @@ class MainActivity : ComponentActivity() {
             }
             is YuriEvent.Queue -> queue = ev.items
             is YuriEvent.Count -> count = ev.n
-            is YuriEvent.Pong -> clockOffset = ev.sts - ev.cts
+            is YuriEvent.Pong -> clockOffset = yuri.clockOffset
             is YuriEvent.HostActive -> {
                 hostOnline = true; hostAway = false; hostLeft = false; graceJob?.cancel()
                 if (roleHost && !hostActive) { hostActive = true; pendingRecover = true }
@@ -317,9 +328,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 媒体源前缀: 纯音频文件永远直通 /media/(无损零延迟); 仅视频文件的音频模式才走 /audio/(服务端预抽音轨) */
+    private fun mediaPrefix(path: String): String
+    {
+        val audioFile = path.substringAfterLast('.', "").lowercase() in
+                setOf("flac", "mp3", "wav", "m4a", "aac", "ogg", "opus")
+        return when {
+            audioFile -> "$API/media/"
+            audioMode -> "$API/audio/"
+            else -> "$API/media/"
+        }
+    }
+
     private fun buildItem(path: String): MediaItem {
         val enc = URLEncoder.encode(path, "UTF-8").replace("+", "%20")
-        val prefix = if (audioMode) "$API/audio/" else "$API/media/"
+        val prefix = mediaPrefix(path)
         return MediaItem.Builder().setUri(prefix + enc).setMediaId(path)
             .setMediaMetadata(MediaMetadata.Builder()
                 .setTitle(nameOf(path)).setArtist("YuriLive").build())
@@ -384,8 +407,7 @@ class MainActivity : ComponentActivity() {
         curName = nameOf(path)
         val p = controller ?: return
         val enc = URLEncoder.encode(path, "UTF-8").replace("+", "%20")
-        val prefix = if (audioMode) "$API/audio/" else "$API/media/"
-        p.setMediaItem(MediaItem.Builder().setUri(prefix + enc).setMediaId(path)
+        p.setMediaItem(MediaItem.Builder().setUri(mediaPrefix(path) + enc).setMediaId(path)
             .setMediaMetadata(MediaMetadata.Builder()
                 .setTitle(nameOf(path)).setArtist("YuriLive").build())
             .build())
@@ -642,12 +664,14 @@ class MainActivity : ComponentActivity() {
                 Text(if (hostActive) "主持人" else followText(), color = Color(0x99FFFFFF),
                     style = MaterialTheme.typography.labelMedium)
                 Slider(
+                    enabled = hostActive,   // ★ guest 不许拖: 进度权威在 host, 拖动只会本地跳变再被拉回
                     value = sliderPos.coerceIn(0f, duration.coerceAtLeast(1f)),
                     onValueChange = { dragging = true; sliderPos = it },
                     onValueChangeFinished = {
                         dragging = false
+                        if (!hostActive) return@Slider
                         controller?.seekTo((sliderPos * 1000).toLong())
-                        if (hostActive) hostSendState()
+                        hostSendState()
                     },
                     valueRange = 0f..duration.coerceAtLeast(1f),
                     modifier = Modifier.padding(horizontal = 12.dp)
@@ -687,7 +711,10 @@ class MainActivity : ComponentActivity() {
                     player = controller
                 }
             },
-            update = { it.player = controller },   // controller 异步就绪后刷新
+            update = {
+                it.player = controller                // controller 异步就绪后刷新
+                it.useController = hostActive         // host 上下线后同步播控层
+            },
             modifier = Modifier.fillMaxWidth().height(250.dp)
         )
     }
