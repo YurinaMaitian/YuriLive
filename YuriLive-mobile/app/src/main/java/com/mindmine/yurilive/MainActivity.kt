@@ -23,6 +23,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -170,6 +172,17 @@ class MainActivity : ComponentActivity() {
         if (listenerAttached) return
         listenerAttached = true
         p.addListener(object : Player.Listener {
+            /** 双条目窗口内切歌(自动衔接/通知栏⏭/物理键): 不产生 STATE_ENDED,
+             *  必须由这里续装 [新当前, 队列下一首] 并广播——否则通知栏⏭点一次就消失,
+             *  且全场要等节流广播才知道换了歌 */
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val id = mediaItem?.mediaId ?: return
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) return
+                if (!hostActive || id == curPath) return
+                playHostPath(id, true)   // 续装窗口
+                hostSendState()          // 物理切歌也是 host 意图, 立即广播
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (playing) {
@@ -223,6 +236,12 @@ class MainActivity : ComponentActivity() {
                 hostOnline = ev.info.hostOnline
                 myName = ev.info.name
                 queue = ev.info.queue
+                // 重连补偿: 若点歌时的 queue 消息曾落在 host 权限生效前的空档被服务端静默丢弃,
+                // hello 会带回空队列——此时用本机队列补发一次(幂等, 服务端权威+广播)
+                if (hostActive && queue.isEmpty() && curPath.isNotEmpty()) {
+                    val local = buildQueueFrom(curPath)
+                    if (local.isNotEmpty()) sendQueueNow(local)
+                }
                 hostAway = false; graceJob?.cancel()
                 val st = ev.info.state
                 if (hostActive) {
@@ -354,7 +373,8 @@ class MainActivity : ComponentActivity() {
         if (s.v.isEmpty()) return
         val localBusy = curPath.isNotEmpty() && controller?.currentMediaItem != null
         if (localBusy && s.v != curPath) {
-            lifecycleScope.launch { delay(300); hostSendState() }
+            // 过期回声(服务端还是旧曲): 不盲报——本机这次播放动作随后必然触发
+            // onIsPlayingChanged, 由事件带真实状态上去纠正, 避免缓冲期误报 playing:false
         } else {
             curPath = s.v; curName = nameOf(s.v)
         }
@@ -365,13 +385,14 @@ class MainActivity : ComponentActivity() {
         val p = controller ?: return
         val localBusy = curPath.isNotEmpty() && p.currentMediaItem != null
         if (localBusy && s.v != curPath) {
-            lifecycleScope.launch { delay(500); hostSendState() }
+            // 过期快照: 不盲报——本机在播, 随后的 Player 事件会带真实状态纠正服务端
             return
         }
         lastState = s
         hostLeft = false
-        playHostPath(s.v, s.playing)               // host 控制流: 装载+广播
+        playHostPath(s.v, s.playing)               // host 控制流: 装载
         p.seekTo((s.pos * 1000).toLong())          // 接管seek到快照位置
+        // 广播交给 Playing/Paused 事件(真实出声/停声才报), 不在此提前盲报
     }
 
     // ================= host 行为 =================
@@ -406,14 +427,17 @@ class MainActivity : ComponentActivity() {
         curPath = path
         curName = nameOf(path)
         val p = controller ?: return
-        val enc = URLEncoder.encode(path, "UTF-8").replace("+", "%20")
-        p.setMediaItem(MediaItem.Builder().setUri(mediaPrefix(path) + enc).setMediaId(path)
-            .setMediaMetadata(MediaMetadata.Builder()
-                .setTitle(nameOf(path)).setArtist("YuriLive").build())
-            .build())
+        // ★ 装载"当前+队列下一首"双条目: 单条目装载时 ExoPlayer 无 SEEK_TO_NEXT 能力,
+        //   Media3 媒体通知会隐藏"下一首"键; 双条目让通知栏的 ⏭ 可用, 且播完自动衔接
+        val items = mutableListOf(buildItem(path))
+        val nxt = nextInQueue(path)
+        if (nxt != null && nxt != path) items += buildItem(nxt)
+        p.setMediaItems(items)
         p.prepare()
         p.playWhenReady = autoplay
-        lifecycleScope.launch { delay(300); hostSendState() }
+        // ★ 不在此提前广播: 300ms 时多半还在缓冲, isPlaying=false 会被误报为"暂停",
+        //   全场 client 跟着暂停/恢复的抖动就是"播一下停一下"循环的来源。
+        //   广播唯一来源 = Player 事件(onIsPlayingChanged), 真实出声才报——对齐桌面端原则
     }
 
     /** 点歌 → 生成以所点项开头的旋转队列(循环) */
@@ -437,8 +461,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pickLibrary(path: String) {
-        yuri.send(JSONObject().put("t", "queue")
-            .put("items", org.json.JSONArray(buildQueueFrom(path))))
+        // ★ 先乐观更新本地队列再装载: playHostPath 要靠它算"下一首"来双条目装载,
+        //   若等服务端 QueueEv 广播回来, 此刻本地队列还是 hello 的旧值(常为空),
+        //   nextInQueue 返回 null → 单条目 → SEEK_TO_NEXT 能力缺失 → 通知栏没有 ⏭
+        val rotated = buildQueueFrom(path)
+        queue = rotated
+        sendQueueNow(rotated)
         playHostPath(path, true)
         showPicker = false
     }
@@ -452,7 +480,7 @@ class MainActivity : ComponentActivity() {
         if (curPath.isEmpty()) return
         syncToPlayer(forceReload = true)   // 模式切换 = 换源重载
         p.seekTo(t)
-        if (hostActive) lifecycleScope.launch { delay(400); hostSendState() }
+        // 广播交给 Player 事件; 暂停态切换无需广播(跟随端看 state.playing 自会同步)
     }
 
     private fun toggleFollow() {
@@ -761,13 +789,14 @@ class MainActivity : ComponentActivity() {
         var dragOffset by remember { mutableStateOf(0f) }
 
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 220.dp)) {
-            itemsIndexed(queue) { i, item ->
+            itemsIndexed(queue, key = { _, item -> item }) { i, item ->
                 val isCur = item == curPath
                 val isDragging = i == dragIdx
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .height(itemH)
+                        .animateItem()   // 置顶/重排平滑滑动(LazyItemScope 成员, 新版 API)
                         .zIndex(if (isDragging) 1f else 0f)
                         .graphicsLayer { translationY = if (isDragging) dragOffset else 0f }
                         .background(
@@ -805,6 +834,21 @@ class MainActivity : ComponentActivity() {
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // 下一首播放(对齐 web/桌面 ↑ 语义): 内层 clickable 优先, 不触发整行播放。
+                    // ripple 指示置空: 默认涟漪会在 ↑ 的矩形边界画出方框, 视觉很脏
+                    if (hostActive && !isCur) {
+                        Text(
+                            "↑",
+                            Modifier
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { playNext(i) }
+                                .padding(end = 6.dp),
+                            color = MaterialTheme.colorScheme.outline,
+                            fontSize = 15.sp
+                        )
+                    }
                     Text("${i + 1}", Modifier.width(24.dp),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.outline)
@@ -820,10 +864,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 下一首播放: 把第 i 项移到"正在播放"的下一位置(与桌面 PlayNext 同序, 服务端权威+广播) */
+    private fun playNext(i: Int) {
+        if (!hostActive || i < 0 || i >= queue.size) return
+        val items = queue.toMutableList()
+        val cur = items.indexOf(curPath)
+        val moved = items.removeAt(i)
+        val insertAt = if (cur < 0) 0 else if (i < cur) cur else cur + 1
+        items.add(insertAt, moved)
+        queue = items
+        sendQueueNow()
+    }
+
     /** 拖拽松手后把本地重排结果发服务端(服务端权威+广播) */
-    private fun sendQueueNow() {
+    private fun sendQueueNow(items: List<String> = queue) {
         yuri.send(JSONObject().put("t", "queue")
-            .put("items", org.json.JSONArray(queue)))
+            .put("items", org.json.JSONArray(items)))
     }
 
     private fun requestBatteryIgnore() {
